@@ -1,0 +1,8 @@
+node_modules
+.next
+.env.local
+input
+output
+*.pdf
+papers_2025.json
+tsconfig.tsbuildinfo
