@@ -6,3 +6,5 @@ output
 *.pdf
 papers_2025.json
 tsconfig.tsbuildinfo
+*.png
+!public/*.png

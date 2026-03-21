@@ -32,6 +32,11 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         />
       </head>
       <body>
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `try{if(localStorage.getItem("darkMode")==="true"){document.documentElement.classList.add("dark");var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute("content","#0f0f0f")}}catch(e){}try{if(navigator.standalone||window.matchMedia("(display-mode: standalone)").matches){document.documentElement.style.setProperty("--app-height",screen.height+"px")}}catch(e){}`,
+          }}
+        />
         {children}
         <script
           dangerouslySetInnerHTML={{

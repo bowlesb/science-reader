@@ -4,10 +4,13 @@ import {
   updateQueueItemStatus,
   updateQueueItemMetadata,
   savePaper,
+  saveFigures,
   recoverStuckItems,
 } from "@/lib/db";
 import { submitPdf, pollUntilDone, getHtml, getMarkdown } from "@/lib/mathpix";
 import { extractMetadata } from "@/lib/metadata";
+import { cleanMathpixHtml, cleanMathpixMarkdown, extractToc } from "@/lib/mathpix-cleanup";
+import { extractFigures } from "@/lib/figure-extraction";
 
 let processingLock = false;
 
@@ -50,11 +53,14 @@ async function processItem(item: { id: string; source_url: string; filename: str
     // Poll until done
     await pollUntilDone(pdfId);
 
-    // Get HTML and markdown
-    const [html, markdown] = await Promise.all([
+    // Get HTML and markdown, then clean up Mathpix artifacts
+    const [rawHtml, rawMarkdown] = await Promise.all([
       getHtml(pdfId),
       getMarkdown(pdfId),
     ]);
+    const html = cleanMathpixHtml(rawHtml);
+    const markdown = cleanMathpixMarkdown(rawMarkdown);
+    const toc = extractToc(html);
 
     // Extract metadata: skip Haiku call if we already have it from Semantic Scholar
     await updateQueueItemStatus(item.id, "extracting");
@@ -63,6 +69,9 @@ async function processItem(item: { id: string; source_url: string; filename: str
       ? { title: item.parsed_title!, authors: item.parsed_authors, year: item.parsed_year }
       : await extractMetadata(markdown);
     const { title, ...paperMeta } = metadata;
+    if (!paperMeta.authors) {
+      console.warn(`[Ingest] ⚠ No authors extracted for: ${title} — metadata extraction may have failed`);
+    }
     if (!hasPrefilledMeta) {
       await updateQueueItemMetadata(item.id, {
         title,
@@ -71,8 +80,17 @@ async function processItem(item: { id: string; source_url: string; filename: str
       });
     }
 
+    // Extract figures from HTML
+    const figures = extractFigures(html);
+
     // Save to DB
-    await savePaper(pdfId, title, html, markdown, paperMeta);
+    await savePaper(pdfId, title, html, markdown, paperMeta, toc);
+
+    // Save extracted figures
+    if (figures.length > 0) {
+      await saveFigures(pdfId, figures);
+      console.log(`[Ingest] Extracted ${figures.length} figures from: ${item.filename}`);
+    }
 
     // Mark complete
     await updateQueueItemStatus(item.id, "complete", undefined, pdfId);

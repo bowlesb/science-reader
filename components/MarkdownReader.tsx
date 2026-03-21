@@ -7,7 +7,7 @@ export interface HighlightInfo {
   chatId: string;
 }
 
-export type SelectionAction = "define" | "relevance" | "ingest";
+export type SelectionAction = "define" | "relevance" | "ingest" | "similar";
 
 interface Props {
   html: string;
@@ -16,6 +16,10 @@ interface Props {
   highlights?: HighlightInfo[];
   onChatHighlightClick?: (chatId: string) => void;
   mobile?: boolean;
+  fontScale?: number;
+  onFontScaleChange?: (scale: number) => void;
+  scrollToHeadingId?: string | null;
+  onScrollComplete?: () => void;
 }
 
 function injectStyles(html: string, darkMode: boolean, mobile?: boolean): string {
@@ -40,6 +44,15 @@ function reportSelection() {
 }
 
 document.addEventListener('mouseup', reportSelection);
+
+// Suppress native context menu so only our custom action buttons show
+document.addEventListener('contextmenu', function(e) {
+  var sel = window.getSelection();
+  var text = sel ? sel.toString().trim() : '';
+  if (text.length > 2) {
+    e.preventDefault();
+  }
+});
 
 // Touch: iOS Safari fires selectionchange when user adjusts selection handles
 var selectionTimer = null;
@@ -123,6 +136,24 @@ window.addEventListener('message', function(e) {
     });
   }
 
+  // Adjust font scale dynamically via zoom (works in all modern browsers)
+  if (e.data.type === 'set-font-scale' && typeof e.data.scale === 'number') {
+    var scale = e.data.scale;
+    var basePadding = window.innerWidth < 768 ? 10 : 20;
+    document.body.style.zoom = String(scale);
+    // Compensate padding so visual whitespace stays constant
+    document.body.style.setProperty('padding', (basePadding / scale) + 'px', 'important');
+  }
+
+  // Scroll to heading by id (for TOC navigation)
+  if (e.data.type === 'scroll-to-heading' && e.data.id) {
+    var el = document.getElementById(e.data.id);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      window.parent.postMessage({ type: 'scroll-to-heading-done' }, '*');
+    }
+  }
+
   // Force scroll recalculation after parent container resize
   if (e.data.type === 'refresh-scroll') {
     var prev = document.documentElement.scrollTop;
@@ -182,6 +213,7 @@ new MutationObserver(applyDarkMode).observe(document.documentElement, { childLis
 <style id="mobile-responsive">
   *, *::before, *::after {
     box-sizing: border-box !important;
+    -webkit-touch-callout: none !important;
   }
   html {
     padding: 0 !important;
@@ -199,10 +231,18 @@ new MutationObserver(applyDarkMode).observe(document.documentElement, { childLis
     line-height: 1.6 !important;
     word-wrap: break-word !important;
     overflow-wrap: break-word !important;
+    -webkit-touch-callout: none !important;
   }
   /* Force all containers to fill available width, preserve auto-centering */
   body * {
     max-width: 100% !important;
+    overflow-wrap: break-word !important;
+    word-break: break-word !important;
+    min-width: 0 !important;
+  }
+  /* Zero out side padding on block containers only – keep inline/table spacing */
+  body > div, body > section, body > article, body > main,
+  body > div > div, body > section > div {
     padding-left: 0 !important;
     padding-right: 0 !important;
   }
@@ -223,7 +263,7 @@ new MutationObserver(applyDarkMode).observe(document.documentElement, { childLis
   h1 { font-size: 1.4em !important; }
   h2 { font-size: 1.25em !important; }
   h3 { font-size: 1.1em !important; }
-  p, li, td, th, dd, dt { font-size: 1em !important; line-height: 1.6 !important; }
+  p, li, td, th, dd, dt { font-size: 1em !important; line-height: 1.6 !important; white-space: normal !important; }
   img { max-width: 100% !important; height: auto !important; }
   table { display: block !important; overflow-x: auto !important; font-size: 0.85em !important; }
   svg { max-width: 100% !important; height: auto !important; }
@@ -263,6 +303,10 @@ export default function MarkdownReader({
   highlights,
   onChatHighlightClick,
   mobile,
+  fontScale = 1.0,
+  onFontScaleChange,
+  scrollToHeadingId,
+  onScrollComplete,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -316,13 +360,59 @@ export default function MarkdownReader({
     sendHighlights();
   }, [sendHighlights]);
 
-  // On iframe load, send highlights after content is ready
+  // Send font scale to iframe
+  const sendFontScale = useCallback(() => {
+    const iframe = iframeRef.current;
+    if (iframe?.contentWindow) {
+      iframe.contentWindow.postMessage({ type: "set-font-scale", scale: fontScale }, "*");
+    }
+  }, [fontScale]);
+
+  // Update iframe font scale when it changes
+  useEffect(() => {
+    sendFontScale();
+  }, [sendFontScale]);
+
+  // On iframe load, send highlights and font scale after content is ready
   const handleIframeLoad = useCallback(() => {
-    setTimeout(sendHighlights, 150);
-  }, [sendHighlights]);
+    setTimeout(() => {
+      sendHighlights();
+      sendFontScale();
+    }, 150);
+  }, [sendHighlights, sendFontScale]);
+
+  // Scroll to heading when requested
+  useEffect(() => {
+    if (!scrollToHeadingId) return;
+    const iframe = iframeRef.current;
+    if (iframe?.contentWindow) {
+      iframe.contentWindow.postMessage(
+        { type: "scroll-to-heading", id: scrollToHeadingId },
+        "*"
+      );
+    }
+  }, [scrollToHeadingId]);
+
+  // Clear selection buttons when clicking anywhere outside the reader iframe
+  useEffect(() => {
+    function handleDocMouseDown(e: MouseEvent) {
+      // If the click is inside our container, the iframe's own mousedown handler
+      // will send a text-selection-clear message. For clicks outside, clear here.
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setSelection(null);
+        setSelectionPos(null);
+      }
+    }
+    document.addEventListener("mousedown", handleDocMouseDown);
+    return () => document.removeEventListener("mousedown", handleDocMouseDown);
+  }, []);
 
   useEffect(() => {
     function handleMessage(e: MessageEvent) {
+      if (e.data?.type === "scroll-to-heading-done" && onScrollComplete) {
+        onScrollComplete();
+        return;
+      }
       if (e.data?.type === "text-selection-clear") {
         setSelection(null);
         setSelectionPos(null);
@@ -347,13 +437,21 @@ export default function MarkdownReader({
     }
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [onChatHighlightClick]);
+  }, [onChatHighlightClick, onScrollComplete]);
 
   const srcDoc = injectStyles(html, darkMode, mobile);
+
+  // Suppress native context menu when our selection action popup is visible
+  const handleContextMenu = useCallback((e: React.MouseEvent) => {
+    if (selection && selectionPos) {
+      e.preventDefault();
+    }
+  }, [selection, selectionPos]);
 
   return (
     <div
       ref={containerRef}
+      onContextMenu={handleContextMenu}
       style={{
         position: "relative",
         height: "100%",
@@ -366,7 +464,7 @@ export default function MarkdownReader({
           style={{
             position: "absolute",
             top: selectionPos.top,
-            left: Math.max(4, Math.min(selectionPos.left, (containerRef.current?.offsetWidth ?? 300) - 200)),
+            left: Math.max(4, Math.min(selectionPos.left, (containerRef.current?.offsetWidth ?? 300) - 280)),
             zIndex: 10,
             display: "flex",
             flexDirection: "row",
@@ -396,6 +494,16 @@ export default function MarkdownReader({
           >
             Ingest
           </button>
+          <button
+            onClick={() => handleAction("similar")}
+            style={{
+              ...actionBtnStyle,
+              background: "#6366f1",
+              ...(mobile ? { padding: "4px 8px", fontSize: "11px" } : {}),
+            }}
+          >
+            Similar
+          </button>
         </div>
       )}
       <iframe
@@ -416,6 +524,57 @@ export default function MarkdownReader({
         sandbox="allow-scripts"
         title="Paper"
       />
+      {/* Font scale control */}
+      {onFontScaleChange && (
+        <div
+          style={{
+            position: "absolute",
+            bottom: mobile ? 12 : 16,
+            right: mobile ? 12 : 16,
+            zIndex: 15,
+            display: "flex",
+            alignItems: "center",
+            gap: 2,
+            background: darkMode ? "rgba(30,30,30,0.9)" : "rgba(255,255,255,0.9)",
+            border: `1px solid ${darkMode ? "#3f3f46" : "#d4d4d8"}`,
+            borderRadius: "10px",
+            padding: "4px",
+            boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
+            backdropFilter: "blur(8px)",
+            WebkitBackdropFilter: "blur(8px)",
+          }}
+        >
+          <button
+            onClick={() => onFontScaleChange(fontScale - 0.1)}
+            disabled={fontScale <= 0.7}
+            style={{
+              ...fontScaleBtnStyle,
+              color: fontScale <= 0.7 ? (darkMode ? "#555" : "#ccc") : (darkMode ? "#e4e4e7" : "#18181b"),
+              fontSize: "13px",
+            }}
+            title="Decrease text size"
+          >
+            A
+          </button>
+          <div style={{
+            width: 1,
+            height: 16,
+            background: darkMode ? "#3f3f46" : "#d4d4d8",
+          }} />
+          <button
+            onClick={() => onFontScaleChange(fontScale + 0.1)}
+            disabled={fontScale >= 1.8}
+            style={{
+              ...fontScaleBtnStyle,
+              color: fontScale >= 1.8 ? (darkMode ? "#555" : "#ccc") : (darkMode ? "#e4e4e7" : "#18181b"),
+              fontSize: "17px",
+            }}
+            title="Increase text size"
+          >
+            A
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -430,4 +589,17 @@ const actionBtnStyle: React.CSSProperties = {
   cursor: "pointer",
   boxShadow: "0 2px 12px rgba(0,0,0,0.25)",
   whiteSpace: "nowrap",
+};
+
+const fontScaleBtnStyle: React.CSSProperties = {
+  background: "transparent",
+  border: "none",
+  cursor: "pointer",
+  padding: "4px 8px",
+  fontWeight: 600,
+  lineHeight: 1,
+  display: "flex",
+  alignItems: "center",
+  justifyContent: "center",
+  fontFamily: "Georgia, serif",
 };

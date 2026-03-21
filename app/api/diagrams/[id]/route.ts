@@ -66,6 +66,16 @@ export async function GET(
     blockquote { border-left: 3px solid #ddd; padding-left: 12px; color: #666; margin: 12px 0; }
 
     .katex-display { margin: 16px 0; overflow-x: auto; }
+
+    /* Force readable contrast — override LLM-generated inline styles */
+    body div, body p, body span, body li, body td, body th, body h2, body h3, body h4, body h5, body h6, body strong, body em, body code, body pre:not(.mermaid) {
+      color: #1a1a1a !important;
+    }
+    @media (prefers-color-scheme: dark) {
+      body div, body p, body span, body li, body td, body th, body h2, body h3, body h4, body h5, body h6, body strong, body em, body code, body pre:not(.mermaid) {
+        color: #e0e0e0 !important;
+      }
+    }
   </style>
 </head>
 <body>
@@ -74,10 +84,32 @@ export async function GET(
   <hr style="border:none;border-top:1px solid #333;margin:16px 0" />
   ${diagram.body_html}
   <script>
+    // Strip LLM-generated inline colors/backgrounds that cause contrast issues
+    document.querySelectorAll('[style]').forEach(el => {
+      if (el.closest('pre.mermaid') || el.closest('svg')) return;
+      el.style.removeProperty('color');
+      el.style.removeProperty('background');
+      el.style.removeProperty('background-color');
+      el.style.removeProperty('background-image');
+    });
+  </script>
+  <script>
     mermaid.initialize({
-      startOnLoad: true,
+      startOnLoad: false,
       theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default',
       securityLevel: 'loose',
+    });
+    document.querySelectorAll('pre.mermaid').forEach(async (el, i) => {
+      const src = el.textContent;
+      try {
+        const { svg } = await mermaid.render('mermaid-' + i, src);
+        el.innerHTML = svg;
+      } catch (err) {
+        console.error('Mermaid parse error:', err);
+        el.classList.remove('mermaid');
+        el.style.cssText = 'background:#1e1e1e;color:#e06c75;padding:16px;border-radius:8px;white-space:pre-wrap;font-size:0.85em;overflow-x:auto;';
+        el.textContent = 'Diagram render error: ' + (err.message || err) + '\\n\\nSource:\\n' + src;
+      }
     });
   </script>
 </body>

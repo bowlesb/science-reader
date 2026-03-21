@@ -3,7 +3,7 @@ const nextConfig = {
   output: 'standalone',
   experimental: {
     instrumentationHook: true,
-    serverComponentsExternalPackages: ['@tavily/core', 'pg'],
+    serverComponentsExternalPackages: ['@tavily/core', 'pg', 'mermaid'],
   },
 };
 

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { tavily } from "@tavily/core";
+import { reportApiError } from "@/lib/api-health";
 import {
   getPaperMarkdown,
   createChat,
@@ -7,12 +8,23 @@ import {
   logCacheUsage,
   searchPapers,
   saveDiagram,
+  pool,
 } from "@/lib/db";
+import { extractMetadata } from "@/lib/metadata";
+import mermaid from "mermaid";
 import { searchAndIngestPaper } from "@/lib/paper-search";
+import {
+  getProvider,
+  type ContentBlock,
+  type LLMUsage,
+  type AgentMessage,
+  type ToolDefinition,
+  type SystemBlock,
+} from "@/lib/llm-provider";
 
-const CLAUDE_API = "https://api.anthropic.com/v1/messages";
-const CLAUDE_MODEL = "claude-sonnet-4-5-20250929";
-const CLAUDE_FALLBACK_MODEL = "claude-haiku-4-5-20251001";
+const provider = getProvider();
+console.log(`[LLM] Using provider: ${provider.name} (primary=${provider.primaryModel}, fallback=${provider.fallbackModel})`);
+
 const MAX_STEPS = 5;
 
 const TAVILY_KEY = process.env.TAVILY_API_KEY;
@@ -25,7 +37,53 @@ if (!TAVILY_KEY) {
 }
 const tvly = tavily({ apiKey: TAVILY_KEY! });
 
-const SYSTEM_PROMPT = `You are a rigorous ML Researcher. You have access to the full text of the paper below.
+// ---- Mermaid server-side validation ----------------------------------------
+
+let mermaidReady = false;
+try {
+  mermaid.initialize({ startOnLoad: false, suppressErrorRendering: true });
+  mermaidReady = true;
+  console.log("[Mermaid] Server-side validation initialized");
+} catch (e) {
+  console.warn("[Mermaid] Server-side validation unavailable:", e);
+}
+
+/**
+ * Extract <pre class="mermaid">...</pre> blocks and validate each with mermaid.parse().
+ * Returns null on success, or an error object on first failure.
+ */
+async function validateMermaidBlocks(
+  bodyHtml: string
+): Promise<{ error: string; block_source: string } | null> {
+  if (!mermaidReady) return null;
+
+  const mermaidBlockRegex = /<pre\s+class="mermaid">([\s\S]*?)<\/pre>/gi;
+  let match;
+  while ((match = mermaidBlockRegex.exec(bodyHtml)) !== null) {
+    const raw = match[1]
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .trim();
+    try {
+      await mermaid.parse(raw);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[Mermaid] Validation failed: ${msg}`);
+      return {
+        error: `Mermaid syntax error: ${msg}`,
+        block_source: raw.slice(0, 500),
+      };
+    }
+  }
+  return null;
+}
+
+// ---- System prompts --------------------------------------------------------
+
+const PAPER_SYSTEM_PROMPT = `You are a rigorous ML Researcher. You have access to the full text of the paper below.
 
 You MUST use the tavily_search tool whenever the user's question involves:
 - External context not found in the paper (e.g., "Compare this to LLaMA 3", "Check this citation")
@@ -34,190 +92,79 @@ You MUST use the tavily_search tool whenever the user's question involves:
 - Verifying factual claims, benchmarks, or metrics against external sources
 Never say you lack access to recent information — always search first. Never guess specific values.
 
+When searching for related work, recent papers, or state-of-the-art, ALWAYS make multiple targeted searches rather than one broad query. Break the topic into specific angles and search each separately. For example, if the paper is about attention-based image super-resolution, search for:
+- "CVPR 2025 image super resolution" (top venue + topic + year)
+- "transformer attention super resolution 2025" (method family)
+- "diffusion model super resolution 2025" (alternative paradigm)
+- "Mamba state space image restoration 2025" (emerging approach)
+This ensures comprehensive coverage across methods, venues, and paradigms. Always include the current year in searches about recent work.
+
 If the user asks you to ingest, add, or read a specific paper, use the ingest_paper tool to find and queue it for ingestion.
 
-You can search the user's paper library using the search_library tool. Use it when the user asks about related papers, similar work, or what else in their library covers a topic. Extract key terms, method names, or author names from the current paper and search with specific keywords. You can call search_library multiple times with different queries to cover different aspects (e.g., topic keywords, author names, method names).
+You can search the user's paper library using the search_library tool. Use it when the user asks about related papers, similar work, or what else in their library covers a topic. Extract key terms, method names, or author names from the current paper and search with specific keywords. You can call search_library multiple times with different queries to cover different aspects (e.g., topic keywords, author names, method names). When searching the web for related work, ALSO search the user's library so you can tell them what they already have and what's new.
 
 You have a create_diagram tool for creating visual explanations. When the user asks for a diagram, visualization, flowchart, architecture overview, or any visual explanation, you MUST call create_diagram. Do NOT describe what you would draw — actually create it.
 How it works: you provide body_html content → the server saves it to a database and wraps it in a full HTML page (with Mermaid.js, KaTeX, and CSS already loaded) → it becomes viewable at /api/diagrams/{id}. The tool result returns this URL and a ready-made markdown_link.
 Inside body_html you can use: Mermaid diagrams (<pre class="mermaid">), inline SVG, HTML tables, styled divs, and KaTeX math ($ and $$). Do NOT include <html>, <head>, or <body> tags — only the inner content. Keep body_html concise — prefer Mermaid over verbose SVG, use short labels, and avoid redundant wrapper divs.
+IMPORTANT Mermaid syntax rules: Use only ASCII in node labels — no Unicode math symbols (×, →, ∂, Σ, ⋆). Use text equivalents instead (e.g., "multiply" or "*" instead of "×", "->" instead of "→"). Wrap any label containing special characters in double quotes: A["label (with parens)"]. Keep labels short. Test-safe characters: letters, digits, spaces, hyphens, underscores, periods, commas, colons, slashes.
 NEVER put raw HTML, SVG, or Mermaid markup in your chat text. After the tool succeeds, include the markdown_link from the result so the user can view the diagram, and add a brief text summary of what it shows.
+
+You can also create small inline visuals directly in chat using live-html code blocks. Write a fenced code block with language tag "live-html" containing HTML body content. The same content types are supported as create_diagram: Mermaid diagrams (<pre class="mermaid">), KaTeX math ($ and $$), HTML tables, inline SVG, and styled divs. Do NOT include <html>, <head>, or <body> tags — only inner content. Example:
+\`\`\`live-html
+<h3>Comparison</h3>
+<table><tr><th>Method</th><th>Accuracy</th></tr><tr><td>Baseline</td><td>82%</td></tr><tr><td>Proposed</td><td>91%</td></tr></table>
+\`\`\`
+
+**When to use plain text (default):** If your response is primarily text — definitions, explanations, summaries, comparisons described in words — just write it as normal markdown in the chat. Do NOT wrap text-only content in live-html or create_diagram. Most responses should be plain text.
+**When to use live-html (inline):** Only when you need actual visual rendering that markdown can't do: Mermaid flowcharts/diagrams, HTML tables with complex formatting, inline SVG graphics, KaTeX formula layouts, or styled step-by-step panels. Best for content under ~100 lines of HTML.
+**When to use create_diagram (saved link):** Only for substantial visual artifacts that benefit from a dedicated page: large Mermaid diagrams, multi-section visual references, complex SVG illustrations, or content over ~100 lines of HTML. Also use when the user explicitly asks to "save" or "create" something reusable. NEVER use create_diagram for text-only content.
+**Proactive visual creation:** When explaining architectures, use Mermaid flowcharts. For comparisons, use tables. For math derivations, use KaTeX layouts. For algorithms, use sequential step panels. Create these visuals proactively — don't ask permission, just include the live-html block alongside your explanation.
 
 When explaining math, use LaTeX format with $ for inline and $$ for display math.
 Always ground your answers in the paper's content. Cite specific sections when possible.
 
 Be thorough and detailed in your responses. When discussing methods, architectures, or results, walk through the reasoning step by step rather than summarizing at a high level. Define background terms, concepts, and notation where it would help the reader — even if they didn't explicitly ask — so the explanation is self-contained. For example, if a paper uses "KL divergence" or "cross-attention", briefly explain what these mean in context before diving into how the paper uses them. Prefer longer, more educational responses over terse ones.`;
 
-interface ChatMessage {
-  role: "user" | "assistant";
-  content: string;
-}
+const GENERIC_SYSTEM_PROMPT = `You are a helpful research assistant. You do NOT have a specific paper loaded, so answer general questions about machine learning, research methodology, statistics, or any topic the user asks about.
 
-interface ClaudeContentBlock {
-  type: string;
-  text?: string;
-  id?: string;
-  name?: string;
-  input?: Record<string, string>;
-}
+You MUST use the tavily_search tool whenever the user's question involves:
+- Current events, recent papers, or state-of-the-art results
+- Any specific year, date, or time period
+- Verifying factual claims, benchmarks, or metrics
+Never say you lack access to recent information — always search first. Never guess specific values.
 
-interface ClaudeMessage {
-  role: "user" | "assistant";
-  content: string | ClaudeContentBlock[];
-}
+If the user asks you to ingest, add, or read a specific paper, use the ingest_paper tool to find and queue it for ingestion.
 
-interface ClaudeUsage {
-  input_tokens?: number;
-  output_tokens?: number;
-  cache_creation_input_tokens?: number;
-  cache_read_input_tokens?: number;
-}
+You can search the user's paper library using the search_library tool. Use it when the user asks about papers in their library, similar work, or what they have on a topic.
 
-const MAX_RETRIES = 3;
-const INITIAL_BACKOFF_MS = 5_000;
+You have a create_diagram tool for creating visual explanations. When the user asks for a diagram, visualization, flowchart, architecture overview, or any visual explanation, you MUST call create_diagram. Do NOT describe what you would draw — actually create it.
+How it works: you provide body_html content → the server saves it to a database and wraps it in a full HTML page (with Mermaid.js, KaTeX, and CSS already loaded) → it becomes viewable at /api/diagrams/{id}. The tool result returns this URL and a ready-made markdown_link.
+Inside body_html you can use: Mermaid diagrams (<pre class="mermaid">), inline SVG, HTML tables, styled divs, and KaTeX math ($ and $$). Do NOT include <html>, <head>, or <body> tags — only the inner content.
+NEVER put raw HTML, SVG, or Mermaid markup in your chat text. After the tool succeeds, include the markdown_link from the result so the user can view the diagram.
 
-async function parseClaudeSSE(
-  res: Response,
-  sseController: ReadableStreamDefaultController
-): Promise<{
-  content: ClaudeContentBlock[];
-  stop_reason: string;
-  usage: ClaudeUsage;
-}> {
-  const reader = res.body!.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+You can also create small inline visuals directly in chat using live-html code blocks. Write a fenced code block with language tag "live-html" containing HTML body content. The same content types are supported as create_diagram: Mermaid diagrams (<pre class="mermaid">), KaTeX math ($ and $$), HTML tables, inline SVG, and styled divs. Do NOT include <html>, <head>, or <body> tags — only inner content. Example:
+\`\`\`live-html
+<h3>Comparison</h3>
+<table><tr><th>Method</th><th>Accuracy</th></tr><tr><td>Baseline</td><td>82%</td></tr><tr><td>Proposed</td><td>91%</td></tr></table>
+\`\`\`
 
-  const contentBlocks: ClaudeContentBlock[] = [];
-  const jsonBuffers = new Map<number, string>();
-  let stopReason = "";
-  let usage: ClaudeUsage = {};
+**When to use plain text (default):** If your response is primarily text — definitions, explanations, summaries, comparisons described in words — just write it as normal markdown in the chat. Do NOT wrap text-only content in live-html or create_diagram. Most responses should be plain text.
+**When to use live-html (inline):** Only when you need actual visual rendering that markdown can't do: Mermaid flowcharts/diagrams, HTML tables with complex formatting, inline SVG graphics, KaTeX formula layouts, or styled step-by-step panels. Best for content under ~100 lines of HTML.
+**When to use create_diagram (saved link):** Only for substantial visual artifacts that benefit from a dedicated page: large Mermaid diagrams, multi-section visual references, complex SVG illustrations, or content over ~100 lines of HTML. Also use when the user explicitly asks to "save" or "create" something reusable. NEVER use create_diagram for text-only content.
+**Proactive visual creation:** When explaining architectures, use Mermaid flowcharts. For comparisons, use tables. For math derivations, use KaTeX layouts. For algorithms, use sequential step panels. Create these visuals proactively — don't ask permission, just include the live-html block alongside your explanation.
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
+When explaining math, use LaTeX format with $ for inline and $$ for display math.
+Be thorough and detailed in your responses.`;
 
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
+// ---- Tool definitions (provider-neutral) -----------------------------------
 
-    for (const line of lines) {
-      if (!line.startsWith("data: ")) continue;
-      const jsonStr = line.slice(6).trim();
-      if (!jsonStr || jsonStr === "[DONE]") continue;
-
-      let data;
-      try {
-        data = JSON.parse(jsonStr);
-      } catch {
-        continue;
-      }
-
-      switch (data.type) {
-        case "message_start":
-          usage = data.message?.usage || {};
-          break;
-
-        case "content_block_start": {
-          const block = data.content_block;
-          if (block.type === "text") {
-            contentBlocks[data.index] = { type: "text", text: "" };
-          } else if (block.type === "tool_use") {
-            contentBlocks[data.index] = {
-              type: "tool_use",
-              id: block.id,
-              name: block.name,
-              input: {},
-            };
-            jsonBuffers.set(data.index, "");
-          }
-          break;
-        }
-
-        case "content_block_delta": {
-          const block = contentBlocks[data.index];
-          if (data.delta.type === "text_delta" && block?.type === "text") {
-            block.text = (block.text || "") + data.delta.text;
-            sseEmit(sseController, {
-              type: "text_delta",
-              text: data.delta.text,
-            });
-          } else if (data.delta.type === "input_json_delta") {
-            const prev = jsonBuffers.get(data.index) || "";
-            jsonBuffers.set(data.index, prev + data.delta.partial_json);
-          }
-          break;
-        }
-
-        case "content_block_stop": {
-          const jsonBuf = jsonBuffers.get(data.index);
-          if (
-            jsonBuf !== undefined &&
-            contentBlocks[data.index]?.type === "tool_use"
-          ) {
-            try {
-              contentBlocks[data.index].input = JSON.parse(jsonBuf);
-            } catch {
-              contentBlocks[data.index].input = {};
-            }
-            jsonBuffers.delete(data.index);
-          }
-          break;
-        }
-
-        case "message_delta":
-          stopReason = data.delta?.stop_reason || stopReason;
-          if (data.usage) {
-            usage.output_tokens = data.usage.output_tokens;
-          }
-          break;
-      }
-    }
-  }
-
-  return { content: contentBlocks, stop_reason: stopReason, usage };
-}
-
-async function callClaudeStream(
-  sseController: ReadableStreamDefaultController,
-  paperMarkdown: string,
-  messages: ClaudeMessage[],
-  options?: { includePaper?: boolean; model?: string }
-): Promise<{
-  content: ClaudeContentBlock[];
-  stop_reason: string;
-  usage: ClaudeUsage;
-}> {
-  const apiKey = process.env.ANTHROPIC_API_KEY!;
-  const includePaper = options?.includePaper !== false;
-  const model = options?.model || CLAUDE_MODEL;
-
-  const system = includePaper
-    ? [
-        {
-          type: "text",
-          text: SYSTEM_PROMPT,
-          cache_control: { type: "ephemeral" },
-        },
-        {
-          type: "text",
-          text: `Here is the full text of the research paper:\n\n${paperMarkdown}`,
-          cache_control: { type: "ephemeral" },
-        },
-      ]
-    : [
-        {
-          type: "text",
-          text: SYSTEM_PROMPT + "\n\n(The paper was provided in the earlier turn — refer to your prior analysis in the conversation.)",
-        },
-      ];
-
-  const tools = [
+function getToolDefinitions(): ToolDefinition[] {
+  return [
     {
       name: "tavily_search",
       description:
         "Search the web for external information not found in the paper. Use this for citation verification, SOTA comparisons, code repositories, author info, or any facts not in the paper.",
-      input_schema: {
+      parameters: {
         type: "object",
         properties: {
           query: {
@@ -232,7 +179,7 @@ async function callClaudeStream(
       name: "ingest_paper",
       description:
         "Search for a research paper by title and add it to the ingestion queue. Use this when the user mentions a paper they want to read or ingest.",
-      input_schema: {
+      parameters: {
         type: "object",
         properties: {
           title: {
@@ -241,8 +188,7 @@ async function callClaudeStream(
           },
           year: {
             type: "number",
-            description:
-              "Optional publication year to narrow search",
+            description: "Optional publication year to narrow search",
           },
         },
         required: ["title"],
@@ -252,7 +198,7 @@ async function callClaudeStream(
       name: "search_library",
       description:
         "Search the user's paper library using keyword queries. Returns papers matching the query ranked by relevance. Use specific keywords, author names, or topic terms rather than full sentences. You can call this multiple times with different queries to broaden the search.",
-      input_schema: {
+      parameters: {
         type: "object",
         properties: {
           query: {
@@ -265,10 +211,36 @@ async function callClaudeStream(
       },
     },
     {
+      name: "fix_metadata",
+      description:
+        "Fix missing or incorrect metadata (authors, year, abstract, keywords) for papers in the library. Can target a specific paper by title or fix all papers with missing metadata. Returns a summary of what was fixed.",
+      parameters: {
+        type: "object",
+        properties: {
+          paper_title: {
+            type: "string",
+            description:
+              "Optional: title (or partial title) of a specific paper to fix. If omitted, fixes all papers with missing metadata.",
+          },
+        },
+        required: [],
+      },
+    },
+    {
+      name: "get_metadata_status",
+      description:
+        "Check the metadata coverage of papers in the library. Returns counts of papers with and without authors, year, abstract, keywords. Use this when the user asks about metadata quality or coverage.",
+      parameters: {
+        type: "object",
+        properties: {},
+        required: [],
+      },
+    },
+    {
       name: "create_diagram",
       description:
-        "Saves HTML body content to the server and returns a URL where the diagram is viewable. The server wraps your body_html in a full page with Mermaid.js, KaTeX CSS/JS, and responsive styles already loaded. You only provide the inner body content. The response includes a markdown_link you should share with the user. Supported content: Mermaid (<pre class=\"mermaid\">), inline SVG, HTML tables, styled text, KaTeX math ($ and $$). Do NOT include <html>/<head>/<body> tags.",
-      input_schema: {
+        'Saves HTML body content to the server and returns a URL where the diagram is viewable. The server wraps your body_html in a full page with Mermaid.js, KaTeX CSS/JS, and responsive styles already loaded. You only provide the inner body content. The response includes a markdown_link you should share with the user. Supported content: Mermaid (<pre class="mermaid">), inline SVG, HTML tables, styled text, KaTeX math ($ and $$). Do NOT include <html>/<head>/<body> tags.',
+      parameters: {
         type: "object",
         properties: {
           title: {
@@ -282,57 +254,129 @@ async function callClaudeStream(
           body_html: {
             type: "string",
             description:
-              "HTML body content only (no <html>/<head>/<body> tags). Use <pre class=\"mermaid\"> for Mermaid diagrams, inline SVG, HTML tables, etc.",
+              'HTML body content only (no <html>/<head>/<body> tags). Use <pre class="mermaid"> for Mermaid diagrams, inline SVG, HTML tables, etc.',
           },
         },
         required: ["title", "description", "body_html"],
       },
     },
   ];
+}
 
-  const payload = JSON.stringify({
-    model,
-    max_tokens: 4096,
-    stream: true,
-    system,
-    tools,
-    messages,
+// ---- System prompt builder -------------------------------------------------
+
+function buildSystemPrompt(
+  paperMarkdown: string,
+  options: { includePaper: boolean; genericMode: boolean }
+): SystemBlock[] {
+  if (options.genericMode) {
+    return [{ text: GENERIC_SYSTEM_PROMPT, cache: false }];
+  }
+  if (options.includePaper) {
+    return [
+      { text: PAPER_SYSTEM_PROMPT, cache: true },
+      {
+        text: `Here is the full text of the research paper:\n\n${paperMarkdown}`,
+        cache: true,
+      },
+    ];
+  }
+  return [
+    {
+      text:
+        PAPER_SYSTEM_PROMPT +
+        "\n\n(The paper was provided in the earlier turn — refer to your prior analysis in the conversation.)",
+      cache: false,
+    },
+  ];
+}
+
+// ---- Generic LLM call with retries + fallback ------------------------------
+
+async function callLLMStream(
+  sseController: ReadableStreamDefaultController,
+  paperMarkdown: string,
+  messages: AgentMessage[],
+  options?: { includePaper?: boolean; model?: string; genericMode?: boolean }
+): Promise<{
+  content: ContentBlock[];
+  stop_reason: string;
+  usage: LLMUsage;
+}> {
+  const includePaper = options?.includePaper !== false;
+  const genericMode = options?.genericMode === true;
+  const model = options?.model || provider.primaryModel;
+
+  const systemBlocks = buildSystemPrompt(paperMarkdown, {
+    includePaper,
+    genericMode,
   });
+  const tools = getToolDefinitions();
+
+  // Choose max_tokens: Anthropic gets full range, DeepSeek caps internally
+  const maxTokens = model === provider.fallbackModel && provider.name === "anthropic" ? 4096 : 16384;
 
   let lastStatus = 0;
   let lastBody = "";
 
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    const res = await fetch(CLAUDE_API, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: payload,
-    });
+  for (let attempt = 0; attempt <= provider.maxRetries; attempt++) {
+    const { url, headers, body } = provider.buildRequest(
+      model,
+      maxTokens,
+      systemBlocks,
+      tools,
+      messages
+    );
+
+    const res = await fetch(url, { method: "POST", headers, body });
 
     if (res.ok) {
-      return await parseClaudeSSE(res, sseController);
+      try {
+        return await provider.parseSSE(res, sseController);
+      } catch (streamErr) {
+        const errMsg =
+          streamErr instanceof Error ? streamErr.message : String(streamErr);
+        console.warn(
+          `[${provider.name}] Stream error on attempt ${attempt + 1}/${provider.maxRetries}: ${errMsg}`
+        );
+        if (attempt < provider.maxRetries) {
+          const backoffMs = Math.min(
+            provider.initialBackoffMs * Math.pow(2, attempt),
+            15_000
+          );
+          console.warn(
+            `[${provider.name}] Retrying in ${(backoffMs / 1000).toFixed(1)}s...`
+          );
+          sseEmit(sseController, {
+            type: "status",
+            message: "Connection interrupted, retrying...",
+            new_step: true,
+          });
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+        throw streamErr;
+      }
     }
 
     lastStatus = res.status;
     lastBody = await res.text();
 
-    // Retry on 429 (rate limit) and 529 (overloaded)
-    if ((res.status === 429 || res.status === 529) && attempt < MAX_RETRIES) {
-      // Use retry-after header if available, otherwise exponential backoff
-      // Cap at 15s to avoid browser timeout — better to fail fast
+    if (
+      provider.retryableStatuses.includes(res.status) &&
+      attempt < provider.maxRetries
+    ) {
       const retryAfterHeader = res.headers.get("retry-after");
       const rawBackoffMs = retryAfterHeader
         ? parseFloat(retryAfterHeader) * 1000
-        : INITIAL_BACKOFF_MS * Math.pow(2, attempt);
+        : provider.initialBackoffMs * Math.pow(2, attempt);
       const backoffMs = Math.min(rawBackoffMs, 15_000);
       console.warn(
-        `[Claude] ${res.status} on ${CLAUDE_MODEL} (attempt ${attempt + 1}/${MAX_RETRIES}), ` +
+        `[${provider.name}] ${res.status} on ${model} (attempt ${attempt + 1}/${provider.maxRetries}), ` +
           `retrying in ${(backoffMs / 1000).toFixed(1)}s` +
-          (rawBackoffMs > 15_000 ? ` (capped from ${(rawBackoffMs / 1000).toFixed(0)}s)` : "") +
+          (rawBackoffMs > 15_000
+            ? ` (capped from ${(rawBackoffMs / 1000).toFixed(0)}s)`
+            : "") +
           `...`
       );
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
@@ -340,40 +384,40 @@ async function callClaudeStream(
     }
   }
 
-  // All Sonnet retries failed with 429/529 — fall back to Haiku
-  if (lastStatus === 429 || lastStatus === 529) {
+  // All retries exhausted — try fallback model if different
+  if (
+    provider.retryableStatuses.includes(lastStatus) &&
+    provider.fallbackModel !== model
+  ) {
     console.warn(
-      `[Claude] ${CLAUDE_MODEL} exhausted ${MAX_RETRIES} retries (${lastStatus}), falling back to ${CLAUDE_FALLBACK_MODEL}`
+      `[${provider.name}] ${model} exhausted ${provider.maxRetries} retries (${lastStatus}), falling back to ${provider.fallbackModel}`
     );
-    const fallbackPayload = JSON.stringify({
-      model: CLAUDE_FALLBACK_MODEL,
-      max_tokens: 4096,
-      stream: true,
-      system,
+    const fallbackMaxTokens = provider.name === "anthropic" ? 4096 : 8192;
+    const { url, headers, body } = provider.buildRequest(
+      provider.fallbackModel,
+      fallbackMaxTokens,
+      systemBlocks,
       tools,
-      messages,
-    });
+      messages
+    );
 
-    const res = await fetch(CLAUDE_API, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: fallbackPayload,
-    });
-
+    const res = await fetch(url, { method: "POST", headers, body });
     if (res.ok) {
-      return await parseClaudeSSE(res, sseController);
+      return await provider.parseSSE(res, sseController);
     }
 
     const text = await res.text();
-    throw new Error(`Claude fallback API error (${res.status}): ${text}`);
+    reportApiError("llm", `${provider.name} fallback failed (${res.status}): ${text.slice(0, 200)}`);
+    throw new Error(
+      `${provider.name} fallback API error (${res.status}): ${text}`
+    );
   }
 
-  throw new Error(`Claude API error (${lastStatus}): ${lastBody}`);
+  reportApiError("llm", `${provider.name} API error (${lastStatus}): ${lastBody.slice(0, 200)}`);
+  throw new Error(`${provider.name} API error (${lastStatus}): ${lastBody}`);
 }
+
+// ---- Tool execution --------------------------------------------------------
 
 async function executeTavilySearch(
   query: string
@@ -415,6 +459,7 @@ async function executeTavilySearch(
     if (err instanceof Error && err.stack) {
       console.error(`[Tavily] Stack: ${err.stack}`);
     }
+    reportApiError("search", `Tavily search failed: ${errMsg.slice(0, 200)}`);
     return {
       error: `Search failed: ${errMsg}`,
       results: [],
@@ -426,16 +471,26 @@ function sseEmit(
   controller: ReadableStreamDefaultController,
   event: Record<string, unknown>
 ) {
-  controller.enqueue(
-    new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
-  );
+  try {
+    controller.enqueue(
+      new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
+    );
+  } catch {
+    // Controller already closed (client disconnected) — ignore
+  }
+}
+
+// ---- Chat endpoint ---------------------------------------------------------
+
+interface ChatMessage {
+  role: "user" | "assistant";
+  content: string;
 }
 
 export async function POST(req: NextRequest) {
-  // Parse and validate the request body before opening the stream
   let body: {
     messages: ChatMessage[];
-    documentId: string;
+    documentId?: string | null;
     chatId?: string;
     highlightText?: string;
     highlightAnchor?: string;
@@ -455,19 +510,18 @@ export async function POST(req: NextRequest) {
     highlightAnchor,
   } = body;
 
-  if (!documentId) {
-    return NextResponse.json(
-      { error: "documentId is required" },
-      { status: 400 }
-    );
-  }
+  const isGenericMode = !documentId;
+  let paperMarkdown = "";
 
-  const paperMarkdown = await getPaperMarkdown(documentId);
-  if (!paperMarkdown) {
-    return NextResponse.json(
-      { error: "Paper not found. Please re-upload." },
-      { status: 404 }
-    );
+  if (!isGenericMode) {
+    const md = await getPaperMarkdown(documentId);
+    if (!md) {
+      return NextResponse.json(
+        { error: "Paper not found. Please re-upload." },
+        { status: 404 }
+      );
+    }
+    paperMarkdown = md;
   }
 
   const stream = new ReadableStream({
@@ -483,7 +537,7 @@ export async function POST(req: NextRequest) {
             ? lastUserMsg.content.slice(0, 80)
             : "New Chat";
           chatId = await createChat(
-            documentId,
+            documentId ?? null,
             title,
             highlightText,
             highlightAnchor
@@ -496,21 +550,21 @@ export async function POST(req: NextRequest) {
           await addChatMessage(chatId, "user", lastMsg.content);
         }
 
-        // Build Claude messages from chat history
-        const claudeMessages: ClaudeMessage[] = messages.map((m) => ({
+        // Build agent messages from chat history
+        const agentMessages: AgentMessage[] = messages.map((m) => ({
           role: m.role,
           content: m.content,
         }));
 
         // Track cumulative usage across steps
-        let totalUsage: ClaudeUsage = {
+        let totalUsage: LLMUsage = {
           input_tokens: 0,
           output_tokens: 0,
           cache_creation_input_tokens: 0,
           cache_read_input_tokens: 0,
         };
 
-        function accumulateUsage(usage: ClaudeUsage) {
+        function accumulateUsage(usage: LLMUsage) {
           totalUsage.input_tokens! += usage.input_tokens || 0;
           totalUsage.output_tokens! += usage.output_tokens || 0;
           totalUsage.cache_creation_input_tokens! +=
@@ -523,14 +577,14 @@ export async function POST(req: NextRequest) {
           await addChatMessage(chatId!, "assistant", text);
 
           console.log(
-            `[Cache] paper=${documentId} chat=${chatId} ` +
+            `[Cache] provider=${provider.name} paper=${documentId ?? "generic"} chat=${chatId} ` +
               `creation=${totalUsage.cache_creation_input_tokens} ` +
               `read=${totalUsage.cache_read_input_tokens} ` +
               `input=${totalUsage.input_tokens} ` +
               `output=${totalUsage.output_tokens}`
           );
           await logCacheUsage(
-            documentId,
+            documentId ?? null,
             chatId!,
             totalUsage.cache_creation_input_tokens!,
             totalUsage.cache_read_input_tokens!,
@@ -548,41 +602,59 @@ export async function POST(req: NextRequest) {
           controller.close();
         }
 
-        // Agent loop: call Claude, execute tools if requested, repeat
-        // Step 0: Sonnet with full paper (deep reasoning)
-        // Step 1+: Haiku without paper (presenting tool results — fast & cheap)
+        // Agent loop: call LLM, execute tools if requested, repeat
+        // Step 0: primary model with full paper (deep reasoning)
+        // Step 1+: fallback model without paper (presenting tool results — fast & cheap)
         for (let step = 0; step < MAX_STEPS; step++) {
           const isFirstStep = step === 0;
 
-          // Emit status before each Claude call
           if (isFirstStep) {
-            sseEmit(controller, { type: "status", message: "Thinking..." });
+            sseEmit(controller, {
+              type: "status",
+              message: "Thinking...",
+              new_step: true,
+            });
           } else {
             sseEmit(controller, {
               type: "status",
               message: "Reading results...",
+              new_step: true,
             });
           }
 
-          const response = await callClaudeStream(
+          const response = await callLLMStream(
             controller,
             paperMarkdown,
-            claudeMessages,
+            agentMessages,
             {
-              includePaper: isFirstStep,
-              model: isFirstStep ? CLAUDE_MODEL : CLAUDE_FALLBACK_MODEL,
+              includePaper: isFirstStep && !isGenericMode,
+              model: isFirstStep
+                ? provider.primaryModel
+                : provider.fallbackModel,
+              genericMode: isGenericMode,
             }
           );
           accumulateUsage(response.usage);
 
           if (response.stop_reason !== "tool_use") {
+            const modelLabel = isFirstStep
+              ? provider.primaryModel
+              : provider.fallbackModel;
             console.log(
-              `[Agent] Step ${step + 1}/${MAX_STEPS} (${isFirstStep ? "sonnet" : "haiku"}): finished with stop_reason=${response.stop_reason}`
+              `[Agent] Step ${step + 1}/${MAX_STEPS} (${modelLabel}): finished with stop_reason=${response.stop_reason}`
             );
-            const text = response.content
+            let text = response.content
               .filter((b) => b.type === "text")
               .map((b) => b.text)
               .join("");
+
+            const hadTruncatedTool =
+              response.stop_reason === "max_length" &&
+              response.content.some((b) => b.type === "tool_use");
+            if (hadTruncatedTool && text.trim().length < 20) {
+              text =
+                "The response was too large to generate in one pass. Please try again with a simpler request (e.g., ask for a shorter or less detailed diagram).";
+            }
 
             await emitResultAndClose(text);
             return;
@@ -599,14 +671,17 @@ export async function POST(req: NextRequest) {
             break;
           }
 
+          const modelLabel = isFirstStep
+            ? provider.primaryModel
+            : provider.fallbackModel;
           console.log(
-            `[Agent] Step ${step + 1}/${MAX_STEPS} (${isFirstStep ? "sonnet" : "haiku"}): requested ${toolUseBlocks.length} tool(s): ` +
+            `[Agent] Step ${step + 1}/${MAX_STEPS} (${modelLabel}): requested ${toolUseBlocks.length} tool(s): ` +
               toolUseBlocks
                 .map((b) => `${b.name}(${JSON.stringify(b.input)})`)
                 .join(", ")
           );
 
-          claudeMessages.push({
+          agentMessages.push({
             role: "assistant",
             content: response.content,
           });
@@ -650,24 +725,31 @@ export async function POST(req: NextRequest) {
                   type: "status",
                   message: "Creating diagram...",
                 });
-                console.log(
-                  `[Agent] Creating diagram: "${input.title}"`
-                );
-                const diagramId = await saveDiagram(
-                  documentId,
-                  chatId!,
-                  input.title,
-                  input.description,
-                  input.body_html
-                );
-                const url = `/api/diagrams/${diagramId}`;
-                result = JSON.stringify({
-                  success: true,
-                  diagram_id: diagramId,
-                  url,
-                  markdown_link: `[View: ${input.title}](${url})`,
-                  instruction: "Include the markdown_link in your response. Do NOT reproduce the HTML content.",
-                });
+                console.log(`[Agent] Creating diagram: "${input.title}"`);
+
+                // Validate mermaid blocks before saving
+                const mermaidError = await validateMermaidBlocks(input.body_html);
+                if (mermaidError) {
+                  console.warn(`[Agent] Diagram rejected — ${mermaidError.error}`);
+                  result = JSON.stringify(mermaidError);
+                } else {
+                  const diagramId = await saveDiagram(
+                    documentId ?? null,
+                    chatId!,
+                    input.title,
+                    input.description,
+                    input.body_html
+                  );
+                  const url = `/api/diagrams/${diagramId}`;
+                  result = JSON.stringify({
+                    success: true,
+                    diagram_id: diagramId,
+                    url,
+                    markdown_link: `[View: ${input.title}](${url})`,
+                    instruction:
+                      "Include the markdown_link in your response. Do NOT reproduce the HTML content.",
+                  });
+                }
               } else if (block.name === "search_library") {
                 const query = block.input!.query;
                 sseEmit(controller, {
@@ -676,10 +758,13 @@ export async function POST(req: NextRequest) {
                 });
                 console.log(`[Agent] Searching library: "${query}"`);
                 const allPapers = await searchPapers(query);
-                const matches = (allPapers as (typeof allPapers[number] & { rank?: number })[])
+                const matches = (
+                  allPapers as (typeof allPapers[number] & { rank?: number })[]
+                )
                   .filter(
                     (p) =>
-                      (p.rank ?? 0) > 0 && p.id !== documentId
+                      (p.rank ?? 0) > 0 &&
+                      (!documentId || p.id !== documentId)
                   )
                   .slice(0, 10);
                 result = JSON.stringify({
@@ -693,6 +778,78 @@ export async function POST(req: NextRequest) {
                     abstract: p.abstract,
                   })),
                 });
+              } else if (block.name === "fix_metadata") {
+                const paperTitle = (block.input as { paper_title?: string })?.paper_title;
+                sseEmit(controller, {
+                  type: "status",
+                  message: paperTitle ? `Fixing metadata for "${paperTitle}"...` : "Fixing all missing metadata...",
+                });
+
+                let query: string;
+                const params: string[] = [];
+                if (paperTitle) {
+                  query = `SELECT id, title, markdown FROM papers WHERE (authors IS NULL OR authors = '') AND LOWER(title) LIKE $1`;
+                  params.push(`%${paperTitle.toLowerCase()}%`);
+                } else {
+                  query = `SELECT id, title, markdown FROM papers WHERE authors IS NULL OR authors = ''`;
+                }
+                const papersToFix = await pool.query(query, params);
+                const fixed: string[] = [];
+                const failed: string[] = [];
+
+                for (const paper of papersToFix.rows) {
+                  try {
+                    const meta = await extractMetadata(paper.markdown);
+                    const updates: string[] = [];
+                    const vals: (string | number)[] = [];
+                    let idx = 1;
+                    if (meta.authors) { updates.push(`authors = $${idx++}`); vals.push(meta.authors); }
+                    if (meta.year) { updates.push(`year = $${idx++}`); vals.push(meta.year); }
+                    if (meta.abstract) { updates.push(`abstract = $${idx++}`); vals.push(meta.abstract); }
+                    if (meta.keywords) { updates.push(`keywords = $${idx++}`); vals.push(meta.keywords); }
+                    if (meta.title && paper.title.startsWith("##")) { updates.push(`title = $${idx++}`); vals.push(meta.title); }
+                    if (updates.length > 0) {
+                      vals.push(paper.id);
+                      await pool.query(`UPDATE papers SET ${updates.join(", ")} WHERE id = $${idx}`, vals);
+                      fixed.push(meta.title || paper.title);
+                    } else {
+                      failed.push(`${paper.title}: LLM could not extract metadata`);
+                    }
+                  } catch (err) {
+                    failed.push(`${paper.title}: ${err instanceof Error ? err.message : "error"}`);
+                  }
+                }
+
+                result = JSON.stringify({
+                  total_found: papersToFix.rows.length,
+                  fixed: fixed.length,
+                  fixed_papers: fixed,
+                  failed: failed.length,
+                  failed_papers: failed,
+                });
+              } else if (block.name === "get_metadata_status") {
+                sseEmit(controller, { type: "status", message: "Checking metadata coverage..." });
+                const stats = await pool.query(`
+                  SELECT
+                    COUNT(*) as total,
+                    COUNT(CASE WHEN authors IS NOT NULL AND authors != '' THEN 1 END) as with_authors,
+                    COUNT(CASE WHEN year IS NOT NULL THEN 1 END) as with_year,
+                    COUNT(CASE WHEN abstract IS NOT NULL AND abstract != '' THEN 1 END) as with_abstract,
+                    COUNT(CASE WHEN keywords IS NOT NULL AND keywords != '' THEN 1 END) as with_keywords
+                  FROM papers
+                `);
+                const s = stats.rows[0];
+                const missing = await pool.query(
+                  `SELECT title, authors, year FROM papers WHERE authors IS NULL OR authors = '' ORDER BY created_at DESC LIMIT 20`
+                );
+                result = JSON.stringify({
+                  total_papers: parseInt(s.total),
+                  with_authors: parseInt(s.with_authors),
+                  with_year: parseInt(s.with_year),
+                  with_abstract: parseInt(s.with_abstract),
+                  with_keywords: parseInt(s.with_keywords),
+                  missing_metadata_papers: missing.rows.map((r: { title: string }) => r.title),
+                });
               } else {
                 console.warn(
                   `[Agent] Unknown tool requested: ${block.name}`
@@ -705,31 +862,31 @@ export async function POST(req: NextRequest) {
                 `[Agent] Tool result for ${block.name} (${block.id}): ${result.slice(0, 200)}${result.length > 200 ? "..." : ""}`
               );
               return {
-                type: "tool_result",
                 tool_use_id: block.id!,
                 content: result,
               };
             })
           );
 
-          claudeMessages.push({
-            role: "user",
-            content: toolResults as unknown as ClaudeContentBlock[],
-          });
+          // Format tool results using the provider's convention
+          const toolMessages = provider.formatToolResults(toolResults);
+          agentMessages.push(...toolMessages);
         }
 
-        // Exhausted MAX_STEPS — one final call with Haiku
+        // Exhausted MAX_STEPS — one final call with fallback model
         sseEmit(controller, {
           type: "status",
           message: "Reading results...",
+          new_step: true,
         });
-        const finalResponse = await callClaudeStream(
+        const finalResponse = await callLLMStream(
           controller,
           paperMarkdown,
-          claudeMessages,
+          agentMessages,
           {
             includePaper: false,
-            model: CLAUDE_FALLBACK_MODEL,
+            model: provider.fallbackModel,
+            genericMode: isGenericMode,
           }
         );
         accumulateUsage(finalResponse.usage);

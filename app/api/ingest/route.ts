@@ -6,6 +6,7 @@ import {
   clearCompletedItems,
 } from "@/lib/db";
 import { isProcessing } from "@/lib/ingest";
+import { getActiveErrors, dismissErrors } from "@/lib/api-health";
 
 // POST /api/ingest — add URLs or local paths to the ingestion queue
 // Body: { urls: string[] } or { urls: {url: string, filename: string}[] }
@@ -113,7 +114,8 @@ export async function GET() {
       failed: items.filter((i) => i.status === "failed").length,
       processing: isProcessing(),
     };
-    return NextResponse.json({ items, summary });
+    const apiErrors = getActiveErrors();
+    return NextResponse.json({ items, summary, apiErrors });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Failed to get queue";
     return NextResponse.json({ error: message }, { status: 500 });

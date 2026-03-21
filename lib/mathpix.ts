@@ -1,3 +1,5 @@
+import { reportApiError } from "./api-health";
+
 const MATHPIX_API = "https://api.mathpix.com/v3/pdf";
 
 function mathpixHeaders() {
@@ -33,6 +35,7 @@ export async function submitPdf(file: File | Blob, filename?: string): Promise<s
 
   if (!res.ok) {
     const text = await res.text();
+    reportApiError("mathpix", `Mathpix submit failed (${res.status}): ${text.slice(0, 200)}`);
     throw new Error(`Mathpix submit failed (${res.status}): ${text}`);
   }
   return (await res.json()).pdf_id;
@@ -45,8 +48,10 @@ export async function pollUntilDone(pdfId: string): Promise<void> {
     });
     const data = await res.json();
     if (data.status === "completed") return;
-    if (data.status === "error")
+    if (data.status === "error") {
+      reportApiError("mathpix", `Mathpix processing error for PDF`);
       throw new Error(`Mathpix error for ${pdfId}`);
+    }
     await new Promise((r) => setTimeout(r, 2000));
   }
   throw new Error("Mathpix polling timed out");

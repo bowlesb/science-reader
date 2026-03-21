@@ -9,11 +9,19 @@ interface Paper {
   year: number | null;
   venue: string | null;
   abstract: string | null;
+  keywords: string | null;
   created_at: string;
   last_opened_at: string | null;
   ingestion_status?: 'pending' | 'downloading' | 'converting' | 'extracting' | 'failed' | null;
   ingestion_error?: string | null;
   rank?: number | null;
+}
+
+export interface ExternalResult {
+  title: string;
+  authors: string;
+  year: number | null;
+  pdfUrl: string;
 }
 
 type SortField = "title" | "authors" | "year" | "venue" | "created_at" | "last_opened_at";
@@ -31,6 +39,9 @@ interface Props {
   loadingId?: string | null;
   searching?: boolean;
   mobile?: boolean;
+  externalResults?: ExternalResult[];
+  externalSearching?: boolean;
+  onIngest?: (pdfUrl: string, title: string) => void;
 }
 
 export type { Paper, SortField, SortOrder };
@@ -90,6 +101,33 @@ function RelevanceBadge({ rank }: { rank: number }) {
   );
 }
 
+function KeywordChips({ keywords }: { keywords: string | null }) {
+  if (!keywords) return null;
+  const items = keywords.split(", ").filter(Boolean).slice(0, 5);
+  if (items.length === 0) return null;
+  return (
+    <div style={{ display: "flex", flexWrap: "wrap", gap: "4px", marginTop: "4px" }}>
+      {items.map((kw) => (
+        <span
+          key={kw}
+          style={{
+            fontSize: "10px",
+            fontWeight: 500,
+            color: "var(--text-secondary)",
+            background: "var(--bg-secondary)",
+            border: "1px solid var(--border)",
+            padding: "1px 6px",
+            borderRadius: "9999px",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {kw}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export default function PaperTable({
   papers,
   sortField,
@@ -102,8 +140,83 @@ export default function PaperTable({
   loadingId,
   searching,
   mobile,
+  externalResults,
+  externalSearching,
+  onIngest,
 }: Props) {
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
+  const [ingestingUrl, setIngestingUrl] = useState<string | null>(null);
+
+  // ─── External results card list ────────────────────────────
+  if (externalResults !== undefined) {
+    if (externalSearching) {
+      return (
+        <div style={{ padding: "2rem", textAlign: "center", color: "var(--text-secondary)" }}>
+          <span className="spinner" style={{
+            display: "inline-block",
+            width: "16px",
+            height: "16px",
+            border: "2px solid var(--border)",
+            borderTop: "2px solid var(--accent)",
+            borderRadius: "50%",
+            marginRight: "8px",
+            verticalAlign: "middle",
+          }} />
+          Searching arXiv &amp; Semantic Scholar...
+        </div>
+      );
+    }
+
+    if (externalResults.length === 0) {
+      return (
+        <div style={{ padding: "2rem", textAlign: "center", color: "var(--text-secondary)" }}>
+          No external results found
+        </div>
+      );
+    }
+
+    return (
+      <div>
+        {externalResults.map((r, i) => (
+          <div
+            key={`${r.pdfUrl}-${i}`}
+            className="paper-card"
+          >
+            <div className="paper-card-title">{r.title}</div>
+            <div className="paper-card-meta">
+              <span>{r.authors?.split(",")[0]?.trim() || "\u2014"}</span>
+              <span>{r.year || "\u2014"}</span>
+              <span className="status-badge">
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (onIngest) {
+                      setIngestingUrl(r.pdfUrl);
+                      onIngest(r.pdfUrl, r.title);
+                    }
+                  }}
+                  disabled={ingestingUrl === r.pdfUrl}
+                  style={{
+                    background: ingestingUrl === r.pdfUrl ? "var(--bg-secondary)" : "var(--accent)",
+                    color: ingestingUrl === r.pdfUrl ? "var(--text-secondary)" : "#fff",
+                    border: "none",
+                    borderRadius: "6px",
+                    padding: "4px 12px",
+                    fontSize: "12px",
+                    fontWeight: 600,
+                    cursor: ingestingUrl === r.pdfUrl ? "default" : "pointer",
+                    transition: "all 0.15s ease",
+                  }}
+                >
+                  {ingestingUrl === r.pdfUrl ? "Queued" : "Ingest"}
+                </button>
+              </span>
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
 
   // ─── Mobile card layout ─────────────────────────────────────
   if (mobile) {
@@ -125,6 +238,7 @@ export default function PaperTable({
               <div className="paper-card-title">
                 {loadingId === p.id ? "Loading..." : p.title || "Untitled"}
               </div>
+              <KeywordChips keywords={p.keywords} />
               <div className="paper-card-meta">
                 {searching && <RelevanceBadge rank={p.rank || 0} />}
                 <span>{p.authors?.split(",")[0]?.trim() || "\u2014"}</span>
@@ -133,7 +247,7 @@ export default function PaperTable({
                   {p.ingestion_status ? (
                     <StatusBadge status={p.ingestion_status} />
                   ) : (
-                    <span style={{ color: "#22c55e", fontSize: "12px" }}>Ready</span>
+                    <span style={{ color: "#22c55e", fontSize: "12px" }}>Ingested</span>
                   )}
                 </span>
               </div>
@@ -153,9 +267,9 @@ export default function PaperTable({
     { field: "title", label: "Title" },
     { field: "authors", label: "Authors", hide: compact },
     { field: "year", label: "Year" },
-    { field: "status", label: "Status", sortable: false },
     { field: "created_at", label: "Added", hide: compact },
     { field: "last_opened_at", label: "Last Opened" },
+    { field: "status", label: "Status", sortable: false },
   ];
 
   const visibleCols = columns.filter((c) => !c.hide);
@@ -255,14 +369,14 @@ export default function PaperTable({
                 style={{
                   padding: "10px 12px",
                   maxWidth: compact ? "200px" : "350px",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
                   color: "var(--text-primary)",
                   fontWeight: 500,
                 }}
               >
-                {loadingId === p.id ? "Loading..." : p.title || "Untitled"}
+                <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {loadingId === p.id ? "Loading..." : p.title || "Untitled"}
+                </div>
+                <KeywordChips keywords={p.keywords} />
               </td>
               {!compact && (
                 <td
@@ -287,18 +401,6 @@ export default function PaperTable({
               >
                 {p.year || "\u2014"}
               </td>
-              <td
-                style={{
-                  padding: "10px 12px",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {p.ingestion_status ? (
-                  <StatusBadge status={p.ingestion_status} />
-                ) : (
-                  <span style={{ color: "#22c55e", fontSize: "13px" }}>Ready</span>
-                )}
-              </td>
               {!compact && (
                 <td
                   style={{
@@ -322,6 +424,18 @@ export default function PaperTable({
                 {p.last_opened_at
                   ? new Date(p.last_opened_at).toLocaleDateString()
                   : "\u2014"}
+              </td>
+              <td
+                style={{
+                  padding: "10px 12px",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {p.ingestion_status ? (
+                  <StatusBadge status={p.ingestion_status} />
+                ) : (
+                  <span style={{ color: "#22c55e", fontSize: "13px" }}>Ingested</span>
+                )}
               </td>
               {onDelete && (
                 <td

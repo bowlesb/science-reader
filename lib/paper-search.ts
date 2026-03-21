@@ -7,6 +7,9 @@ interface SemanticScholarPaper {
   authors?: { name: string }[];
   externalIds?: { ArXiv?: string; DOI?: string };
   openAccessPdf?: { url: string };
+  publicationDate?: string;
+  abstract?: string;
+  citationCount?: number;
 }
 
 interface ArxivEntry {
@@ -24,6 +27,13 @@ interface SearchResult {
   authors?: string;
   pdfUrl?: string;
   message: string;
+}
+
+export interface ExternalPaperResult {
+  title: string;
+  authors: string;
+  year: number | null;
+  pdfUrl: string;
 }
 
 // ─── Semantic Scholar ──────────────────────────────────────────────────
@@ -215,5 +225,172 @@ async function queueResult(result: SearchResult): Promise<void> {
     title: result.title,
     authors: result.authors,
     year: result.year,
+  });
+}
+
+// ─── Recent paper search (for feed discovery) ───────────────────────
+
+export interface FeedSearchResult {
+  title: string;
+  authors: string;
+  year: number | null;
+  pdfUrl: string;
+  abstract: string;
+  publicationDate: string | null;
+  citationCount: number;
+  source: string;
+  externalId: string | null;
+}
+
+export async function searchRecentPapers(
+  topic: string,
+  daysBack: number = 30
+): Promise<FeedSearchResult[]> {
+  const now = new Date();
+  const from = new Date(now.getTime() - daysBack * 24 * 60 * 60 * 1000);
+  const formatDate = (d: Date) => d.toISOString().split("T")[0];
+
+  const params = new URLSearchParams({
+    query: topic,
+    fields:
+      "title,authors,year,externalIds,openAccessPdf,publicationDate,abstract,citationCount",
+    limit: "20",
+    publicationDateOrYear: `${formatDate(from)}:${formatDate(now)}`,
+  });
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(
+      `https://api.semanticscholar.org/graph/v1/paper/search?${params}`,
+      { headers: { "User-Agent": "PaperReader/1.0" } }
+    );
+
+    if (res.ok) {
+      const data = await res.json();
+      const papers: SemanticScholarPaper[] = data.data || [];
+      return papers
+        .filter((p) => {
+          return (
+            p.openAccessPdf?.url ||
+            p.externalIds?.ArXiv
+          );
+        })
+        .map((p) => {
+          const pdfUrl =
+            p.openAccessPdf?.url ||
+            `https://arxiv.org/pdf/${p.externalIds!.ArXiv}.pdf`;
+          return {
+            title: p.title,
+            authors: p.authors?.map((a) => a.name).join(", ") || "",
+            year: p.year ?? null,
+            pdfUrl,
+            abstract: p.abstract || "",
+            publicationDate: p.publicationDate || null,
+            citationCount: p.citationCount || 0,
+            source: "semantic_scholar",
+            externalId: p.paperId || null,
+          };
+        });
+    }
+
+    if (res.status === 429 && attempt < 2) {
+      console.warn(
+        `[PaperSearch] Semantic Scholar 429 for topic "${topic}", retry ${attempt + 1}/2`
+      );
+      await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+      continue;
+    }
+
+    // Non-retryable error or exhausted retries
+    if (res.status === 429) {
+      throw new Error("rate_limited");
+    }
+    console.warn(
+      `[PaperSearch] Semantic Scholar feed search failed (${res.status}) for "${topic}"`
+    );
+    return [];
+  }
+
+  return [];
+}
+
+// ─── External search (returns all results without ingesting) ─────────
+
+function semanticScholarToExternal(
+  papers: SemanticScholarPaper[]
+): ExternalPaperResult[] {
+  const results: ExternalPaperResult[] = [];
+  for (const paper of papers) {
+    let pdfUrl: string | undefined;
+    if (paper.openAccessPdf?.url) {
+      pdfUrl = paper.openAccessPdf.url;
+    } else if (paper.externalIds?.ArXiv) {
+      pdfUrl = `https://arxiv.org/pdf/${paper.externalIds.ArXiv}.pdf`;
+    }
+    if (pdfUrl) {
+      results.push({
+        title: paper.title,
+        authors: paper.authors?.map((a) => a.name).join(", ") || "",
+        year: paper.year ?? null,
+        pdfUrl,
+      });
+    }
+  }
+  return results;
+}
+
+function arxivEntriesToExternal(entries: ArxivEntry[]): ExternalPaperResult[] {
+  return entries.map((e) => ({
+    title: e.title,
+    authors: e.authors,
+    year: e.year || null,
+    pdfUrl: e.pdfUrl,
+  }));
+}
+
+export async function searchExternalPapers(
+  query: string
+): Promise<ExternalPaperResult[]> {
+  const results: ExternalPaperResult[] = [];
+
+  // Semantic Scholar
+  try {
+    const params = new URLSearchParams({
+      query,
+      fields: "title,authors,year,externalIds,openAccessPdf",
+      limit: "10",
+    });
+    const res = await fetch(
+      `https://api.semanticscholar.org/graph/v1/paper/search?${params}`,
+      { headers: { "User-Agent": "PaperReader/1.0" } }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      results.push(...semanticScholarToExternal(data.data || []));
+    }
+  } catch {
+    console.warn("[PaperSearch] Semantic Scholar search failed");
+  }
+
+  // arXiv
+  try {
+    const arxivQuery = encodeURIComponent(`all:"${query}"`);
+    const url = `https://export.arxiv.org/api/query?search_query=${arxivQuery}&max_results=10&sortBy=relevance`;
+    const res = await fetch(url, {
+      headers: { "User-Agent": "PaperReader/1.0" },
+    });
+    if (res.ok) {
+      const xml = await res.text();
+      results.push(...arxivEntriesToExternal(parseArxivEntries(xml)));
+    }
+  } catch {
+    console.warn("[PaperSearch] arXiv search failed");
+  }
+
+  // Deduplicate by pdfUrl
+  const seen = new Set<string>();
+  return results.filter((r) => {
+    if (seen.has(r.pdfUrl)) return false;
+    seen.add(r.pdfUrl);
+    return true;
   });
 }
